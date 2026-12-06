@@ -148,7 +148,7 @@ static void tile_task(gpointer data, gpointer user)
     char url[160];
     snprintf(url, sizeof url, TILE_URL, t->z, t->x, t->y);
     size_t len = 0;
-    char *data = http_fetch(url, &len);
+    char *raw = http_fetch(url, &len);
 
     g_mutex_lock(&t->tc->lock);
     k = tkey(t->z, t->x, t->y);
@@ -159,9 +159,9 @@ static void tile_task(gpointer data, gpointer user)
     g_mutex_unlock(&t->tc->lock);
 
     GdkPixbuf *pb = NULL;
-    if (data) {
+    if (raw) {
         GdkPixbufLoader *ld = gdk_pixbuf_loader_new();
-        if (gdk_pixbuf_loader_write(ld, (guchar *)data, len, NULL))
+        if (gdk_pixbuf_loader_write(ld, (guchar *)raw, len, NULL))
             gdk_pixbuf_loader_close(ld, NULL);
         pb = gdk_pixbuf_loader_get_pixbuf(ld);
         if (pb) {
@@ -176,7 +176,7 @@ static void tile_task(gpointer data, gpointer user)
             }
         }
         g_object_unref(ld);
-        free(data);
+        free(raw);
     }
     ReadyItem *r = g_new(ReadyItem, 1);
     *r = (ReadyItem){ t->tc, t->z, t->x, t->y, pb };

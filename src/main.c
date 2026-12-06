@@ -485,7 +485,7 @@ int main(int argc, char **argv)
     a.tc = tile_cache_new(cache, tile_ready, &a);
 
     GtkApplication *app = gtk_application_new("org.local.gmap",
-                                             G_APPLICATION_FLAGS_NONE);
+                                             G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activate), &a);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
