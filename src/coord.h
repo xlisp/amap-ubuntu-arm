@@ -9,7 +9,7 @@ void gcj02_to_wgs84(double glat, double glon, double *wlat, double *wlon);
 double haversine_m(double lat1, double lon1, double lat2, double lon2);
 double bearing_deg(double lat1, double lon1, double lat2, double lon2);
 
-/* 解码 Valhalla Polyline6 (1e-6 精度), 返回 0 成功, 调用方 free(*out_lats/*out_lons) */
+/* 解码 Valhalla Polyline6 (1e-6 精度), 返回 0 成功, 调用方 free(*out_lats 和 *out_lons) */
 int decode_polyline6(const char *encoded, double **out_lats, double **out_lons, int *out_n);
 
 /* 点到折线的最近投影: 返回最近线段索引, 输出垂足经纬度、偏航距离(米)、剩余路线距离(米) */

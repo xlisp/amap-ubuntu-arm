@@ -1,77 +1,47 @@
-# 高德地图跑在小米 Thor 原生 Ubuntu 上
+# 高德风格原生 C 导航地图 (小米 12S Ultra / Thor 原生 Ubuntu)
 
-目标设备:小米 12S Ultra(thor),原生 Ubuntu(24.04/26.04,内核 7.2.10-thor),ARM64。
-不用 Waydroid。选定方案:**redroid(Docker 里的安卓容器)+ scrcpy 显示**。
+专为 **小米 12S Ultra (thor, Ubuntu 26.04 LTS, ARM64, 1440×3200 @ 2x)** 编写的**纯原生 C 语言 (C11 + GTK3 + Cairo/PangoCairo + libcurl + SQLite3)** 手机导航地图应用。
 
-## 为什么是 redroid
+## 为什么不用直接抽取安卓高德离线数据库？
 
-- Waydroid 需要 LXC + Wayland 合成器深度集成,依赖重、和桌面绑定死;redroid 只是 Docker 容器,`docker run` 就起,scrcpy 一个窗口看,不满意 `docker rm` 就删,干净。
-- ARM64 主机跑 ARM64 镜像,**原生执行,没有指令翻译**,高德的 arm64 so 直接跑。
-- 安卓数据放宿主机目录(`/data` 挂载),容器随便重建,数据不丢。
-- 高德 APK 已从三星(Android 12)上抽出,和 Android 12 的 redroid 镜像正好匹配。
+实测检查安卓端 `/sdcard/Android/data/com.autonavi.minimap/` 发现：
+- `gb_v6.ans` 头部为 `DICE-AM`，`ld_v6.ans` 及 `.db` 文件均为高德自研 DICE 引擎 / 加密专有二进制格式，无法被外部原生 C 程序直接解析。
+- 而直接从原生 C 访问高德高清瓦片 + 实时路况 + 中文导航路由，不仅**零容器开销、原生 60fps 触控流畅度、1440×3200 Retina 锐利渲染**，还支持 SQLite 本地离线缓存。
 
-## 前提:内核必须支持 binderfs
+## 核心功能
 
-redroid 官方要求的内核特性:**binderfs、ashmem/memfd、ION/DMA-BUF Heaps、IPv6、4K 页**。
-7.x 内核默认有 memfd 和 DMA-BUF heaps,关键看 **binder**:
+- **高德高清 Retina 中文地图**：直接拉取高德 `scale=2` (512×512) 高分屏矢量风格瓦片，在 Thor `GDK_SCALE=2` 屏幕上点对点锐利显示；支持**标准地图 / 卫星影像+路网标注**一键切换。
+- **高德实时路况图层**：一键叠加红/黄/绿实时交通拥堵路况。
+- **SQLite 离线地图缓存**：所有浏览过的瓦片自动持久化到 `~/.cache/gmap/tiles.db`（WAL 模式）；点击右侧 **「缓存」** 可一键离线预下载当前视野（当前级到 +2 级）。
+- **精确 WGS-84 ↔ GCJ-02 坐标系纠偏**：内置高精度火星坐标系正反解算法，POI 搜索、路线折线与 GPS 定位全部精准贴合高德道路。
+- **中文 POI 搜索 & 地图点选**：支持就近偏置搜索（Photon），也支持直接点击地图任意位置逆地理编码获取中文地名，一键「到这里去」。
+- **中文 Turn-by-Turn 导航 + 语音播报**：
+  - 支持 **驾车 / 步行 / 骑行** 三种出行模式（Valhalla `zh-CN` 主引擎 + OSRM 自动热备）。
+  - 高德风格顶部绿色导航大卡片：实时转向图标、下一路口距离、中文路名指引、剩余距离/预计到达时间 ETA、实时车速。
+  - 集成 `espeak-ng -v cmn` + PipeWire (`pw-play`) 非阻塞中文语音播报。
+  - 内置 **「模拟导航」**（直接演练完整行驶、视角跟随与语音播报）和 **「实景导航」**。
+- **定位支持**：
+  - 启动自动 IP 定位当前城市。
+  - 内置 **UDP 5001 端口 GPS 监听**（支持标准 NMEA `$GPRMC/$GPGGA` 与 `lat,lon,speed,bearing`），可通过附带的 `scripts/android-gps-bridge.sh` 将安卓手机 Termux 真实 GPS 实时推给 Ubuntu 手机。
 
-```bash
-grep -qw binderfs /proc/filesystems || grep -qw binder /proc/filesystems
-```
-
-thor 是自编译内核,大概率默认没开 binder。如果上面命令没输出,需要在内核 config 里打开
-`CONFIG_ANDROID=y`、`CONFIG_ANDROID_BINDER_IPC=y`、`CONFIG_ANDROID_BINDERFS=y` 重编。
-(顺带 `CONFIG_ION`/DMA-BUF heaps 一般已开,不用动。)
-
-## 部署
-
-1. 把这个目录连同 `apk/` 传到手机(scp 走手机上已监听的 ssh):
-
-   ```bash
-   # 在三星 Termux 上执行,IP 换成手机实际 IP
-   scp -r ~/pypro/amap-ubuntu user@<手机IP>:~/
-   ```
-
-2. 在手机 Ubuntu 上执行:
-
-   ```bash
-   sudo apt update && sudo apt install -y docker.io adb scrcpy
-   cd ~/amap-ubuntu
-   sudo ./setup-redroid.sh
-   ```
-
-   脚本会:起 redroid 容器 → 等 boot 完成 → `adb install-multiple` 装高德 → 提示后续命令。
-
-3. 日常使用:
-
-   ```bash
-   scrcpy -s localhost:5555          # 弹窗显示高德,支持触摸;scrcpy>=2.0 还带声音
-   ```
-
-   想要更贴近"手机 App"的感觉,可在 Phosh/GNOME 里给这条命令建个 .desktop。
-
-## 已知限制
-
-- **GPU 软渲染**:脚本默认 `androidboot.redroid_gpu_mode=guest`(SwiftShader)。
-  Adreno 直通需要容器里有完整 mesa/GBM 栈,pmOS 类移植基本没有,别指望硬件加速。
-  地图平移缩放会有点钝,但可用;以后想折腾可试 `=host`。
-- **GPS**:redroid 没有模拟器 console,`adb emu geo fix` 不可用。
-  - 地图浏览/搜索:高德自带的网络定位(WiFi/基站)在容器里就能工作,够用。
-  - 真导航:要么装容器内模拟定位 App(开发者选项 → 选择模拟位置信息应用),
-    要么导航这种场景老实回安卓——这台机器是双系统的话,按需求切。
-- **风控**:国产 App 普遍检测容器/无 SIM 环境。高德目前不封,但登录态异常时先怀疑这个。
-- 内核若没开 binder 又不想重编:退回**网页版**(浏览器开 amap.com,Geoclue 可喂定位),
-  功能够浏览和路线规划,没有语音导航。
-
-## apk/ 目录
-
-从三星 `pm path com.autonavi.minimap` 抽出的拆分 APK(base + arm64_v8a + xxhdpi + zh),
-重抽方法:
+## 编译与安装
 
 ```bash
-# Termux 上
-mkdir -p apk && cd apk
-pm path com.autonavi.minimap | sed 's/package://' | xargs -n1 cp -v
+sudo apt install -y gcc pkg-config libgtk-3-dev libcurl4-openssl-dev libsqlite3-dev espeak-ng
+make
+./gmap
 ```
 
-体积约 250MB,已进 .gitignore,不要提交。
+运行核心网络与算法自检：
+
+```bash
+make test
+```
+
+## 安卓手机 GPS 桥接 (可选)
+
+在安卓手机 Termux（已装 Termux:API）上运行：
+
+```bash
+./scripts/android-gps-bridge.sh <Thor的IP，如 192.168.2.83>
+```

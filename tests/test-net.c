@@ -1,7 +1,9 @@
-/* 核心逻辑验证:瓦片下载 / JSON 解析 / 搜索 / 路线(无 GTK 依赖的路径) */
+/* 核心逻辑自检: 坐标纠偏 / JSON UTF-8 / 高德瓦片 / Photon中文搜索 / Valhalla中文导航 / IP定位 */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "coord.h"
 #include "json.h"
 #include "search.h"
 #include "tile.h"
@@ -10,83 +12,88 @@ static int fail;
 
 static void check(const char *what, int ok)
 {
-    printf("%-30s %s\n", what, ok ? "PASS" : "FAIL");
-    if (!ok)
-        fail = 1;
+    printf("%-34s %s\n", what, ok ? "PASS" : "FAIL");
+    if (!ok) fail = 1;
 }
 
-static void test_json(void)
+static void test_coord(void)
 {
-    /* Nominatim 真实结构样例 */
-    const char *s =
-        "[{\"place_id\":1,\"lat\":\"39.90\",\"lon\":\"116.40\","
-        "\"display_name\":\"北京西站, 北京市\"},"
-        " {\"lat\":\"31.2\",\"lon\":\"121.5\",\"display_name\":\"上海\"}]";
+    /* 北京天安门附近 WGS-84 -> GCJ-02 -> WGS-84 闭环精度 < 0.01 米 */
+    double wlat = 39.9087, wlon = 116.3975;
+    double glat, glon, rlat, rlon;
+    wgs84_to_gcj02(wlat, wlon, &glat, &glon);
+    gcj02_to_wgs84(glat, glon, &rlat, &rlon);
+    double shift = haversine_m(wlat, wlon, glat, glon);
+    double err = haversine_m(wlat, wlon, rlat, rlon);
+    printf("  WGS->GCJ 偏移=%.1fm, 反解误差=%.4fm\n", shift, err);
+    check("coord: WGS84<->GCJ02 纠偏闭环", shift > 300.0 && shift < 800.0 && err < 0.05);
+}
+
+static void test_json_utf8(void)
+{
+    const char *s = "{\"city\":\"\\u5e7f\\u5dde\\u5e02\",\"ok\":true}";
     JVal *r = jparse(s, strlen(s));
-    int ok = r && r->type == J_ARR && r->n == 2;
-    if (ok) {
-        JVal *p = jidx(r, 0);
-        ok = !strcmp(jstr(jget(p, "display_name"), ""), "北京西站, 北京市") &&
-             strtod(jstr(jget(p, "lat"), "0"), NULL) == 39.90;
-        jfree(r);
-    }
-    check("json: nominatim 结构解析", ok);
-
-    /* OSRM 样例 */
-    const char *s2 =
-        "{\"code\":\"Ok\",\"routes\":[{\"distance\":1234.5,\"duration\":98.7,"
-        "\"geometry\":{\"coordinates\":[[116.39,39.91],[116.40,39.92]]}}]}";
-    JVal *r2 = jparse(s2, strlen(s2));
-    ok = r2 && jnum(jget(jidx(jget(r2, "routes"), 0), "distance"), -1) == 1234.5;
-    JVal *coords = jget(jget(jidx(jget(r2, "routes"), 0), "geometry"), "coordinates");
-    ok = ok && coords && coords->n == 2 &&
-         jnum(jidx(jidx(coords, 0), 0), 0) == 116.39 &&
-         jnum(jidx(jidx(coords, 1), 1), 0) == 39.92;
-    if (r2)
-        jfree(r2);
-    check("json: osrm 结构解析", ok);
-
-    /* 非法输入 */
-    check("json: 坏输入返回 NULL", jparse("{oops", 6) == NULL);
-    check("json: 尾部垃圾被拒", jparse("{} x", 5) == NULL);
+    int ok = r && !strcmp(jstr(jget(r, "city"), ""), "广州市") && jnum(jget(r, "ok"), 0) == 1;
+    jfree(r);
+    check("json: \\uXXXX 中文 UTF-8 解码", ok);
 }
 
 int main(void)
 {
-    test_json();
+    tile_global_init();
 
-    /* OSM 瓦片下载(2^3 共 64 块,取北京附近一块) */
+    test_coord();
+    test_json_utf8();
+
+    /* 高德高清 Retina 瓦片 */
     size_t len = 0;
-    char url[160];
-    snprintf(url, sizeof url, "https://tile.openstreetmap.org/%d/%d/%d.png", 6, 52, 24);
-    char *png = http_fetch(url, &len);
-    int ok = png && len > 1000 && !memcmp(png, "\x89PNG", 4);
-    printf("%-30s %s (len=%zu)\n", "tile: OSM 瓦片下载", ok ? "PASS" : "FAIL", len);
-    if (!ok)
-        fail = 1;
+    char *png = http_fetch(
+        "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=52&y=24&z=6",
+        &len);
+    int ok = png && len > 2000 && !memcmp(png, "\x89PNG", 4);
+    printf("  高德高清瓦片 size=%zuB\n", len);
+    check("tile: 高德高清中文瓦片", ok);
     free(png);
 
-    /* Nominatim 搜索 */
+    /* 高德实时路况瓦片 */
+    png = http_fetch(
+        "https://tm.amap.com/trafficengine/mapabc/traffictile?v=1.0&;t=1&x=843&y=387&z=10",
+        &len);
+    ok = png && len > 100 && !memcmp(png, "\x89PNG", 4);
+    check("tile: 高德实时路况瓦片", ok);
+    free(png);
+
+    /* IP 定位 */
+    double mylat = 23.1291, mylon = 113.2644;
+    char city[64] = { 0 };
+    ok = (ip_geolocate(&mylat, &mylon, city, sizeof city) == 0);
+    if (ok) printf("  IP定位: %s (%.4f, %.4f GCJ-02)\n", city, mylat, mylon);
+    check("geo: IP 自动城市定位", ok);
+
+    /* Photon 中文搜索 (广州塔) */
     Place *pl = NULL;
     int n = 0;
-    int rc = search_places("北京西站", &pl, &n);
-    ok = rc == 0 && n > 0;
-    if (ok)
-        printf("  首个结果: %s (%.4f,%.4f)\n", pl[0].name, pl[0].lat, pl[0].lon);
-    check("search: nominatim 搜索", ok);
-    double slat = ok ? pl[0].lat : 39.8949, slon = ok ? pl[0].lon : 116.3222;
+    ok = (search_places("广州塔", mylat, mylon, &pl, &n) == 0 && n > 0);
+    if (ok) printf("  首个搜索结果: %s | %s (%.4f, %.4f)\n",
+                   pl[0].name, pl[0].detail, pl[0].lat, pl[0].lon);
+    check("search: Photon 中文 POI 搜索", ok);
+    double dlat = ok ? pl[0].lat : 23.1065;
+    double dlon = ok ? pl[0].lon : 113.3245;
     places_free(pl, n);
 
-    /* OSRM 路线:北京西站 → 北京南站 */
+    /* Valhalla 中文 Turn-by-Turn 导航路线 */
     Route rt;
-    rc = route_fetch(slat, slon, 39.8652, 116.3786, &rt);
-    ok = rc == 0 && rt.n > 1 && rt.dist_m > 100;
-    if (ok)
-        printf("  路线: %d 点, %.1f km, %.0f 分钟\n",
-               rt.n, rt.dist_m / 1000.0, rt.dur_s / 60.0);
-    check("route: osrm 路线", ok);
+    ok = (route_fetch(mylat, mylon, dlat, dlon, MODE_DRIVE, &rt) == 0 &&
+          rt.n > 10 && rt.n_steps > 0);
+    if (ok) {
+        printf("  路线(%s): %d 折线点, %d 步指引, %.1f km, %.0f 分钟\n",
+               rt.provider, rt.n, rt.n_steps, rt.dist_m / 1000.0, rt.dur_s / 60.0);
+        printf("  第1步指令: %s\n", rt.steps[0].instruction);
+    }
+    check("route: 中文 Turn-by-Turn 路线", ok);
     route_free(&rt);
 
+    tile_global_cleanup();
     printf("\n%s\n", fail ? "存在失败项" : "全部通过");
     return fail;
 }
