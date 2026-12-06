@@ -61,7 +61,22 @@ static int jpush(JVal *c, char *key, JVal *val)
     return 0;
 }
 
-/* 解析 UTF-8 字符串,处理常见转义;\uXXXX 保留为替换符,本项目仅显示文本,够用 */
+static int hex4(const char *s, unsigned *out)
+{
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)s[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+/* 解析 UTF-8 字符串, 完整支持 \uXXXX 及 UTF-16 代理对转 UTF-8 */
 static char *parse_str(P *p)
 {
     if (p->pos >= p->len || p->s[p->pos] != '"')
@@ -72,7 +87,7 @@ static char *parse_str(P *p)
     if (!out)
         return NULL;
 #define PUT(ch) do { \
-        if (n + 4 >= cap) { \
+        if (n + 8 >= cap) { \
             char *t = realloc(out, cap *= 2); \
             if (!t) { free(out); return NULL; } \
             out = t; \
@@ -98,11 +113,38 @@ static char *parse_str(P *p)
             case '"': PUT('"');  break;
             case '\\': PUT('\\'); break;
             case '/': PUT('/');  break;
-            case 'u':
-                if (p->pos + 4 > p->len) { free(out); return NULL; }
+            case 'u': {
+                unsigned cp = 0;
+                if (p->pos + 4 > p->len || hex4(p->s + p->pos, &cp) != 0) {
+                    free(out);
+                    return NULL;
+                }
                 p->pos += 4;
-                PUT('?');  /* \uXXXX 不展开成 UTF-8,占位 */
+                if (cp >= 0xD800 && cp <= 0xDBFF && p->pos + 6 <= p->len &&
+                    p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
+                    unsigned lo = 0;
+                    if (hex4(p->s + p->pos + 2, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        p->pos += 6;
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    }
+                }
+                if (cp < 0x80) {
+                    PUT(cp);
+                } else if (cp < 0x800) {
+                    PUT(0xC0 | (cp >> 6));
+                    PUT(0x80 | (cp & 0x3F));
+                } else if (cp < 0x10000) {
+                    PUT(0xE0 | (cp >> 12));
+                    PUT(0x80 | ((cp >> 6) & 0x3F));
+                    PUT(0x80 | (cp & 0x3F));
+                } else {
+                    PUT(0xF0 | (cp >> 18));
+                    PUT(0x80 | ((cp >> 12) & 0x3F));
+                    PUT(0x80 | ((cp >> 6) & 0x3F));
+                    PUT(0x80 | (cp & 0x3F));
+                }
                 break;
+            }
             default: free(out); return NULL;
             }
         } else {
