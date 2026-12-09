@@ -20,17 +20,34 @@
   - 高德风格顶部绿色导航大卡片：实时转向图标、下一路口距离、中文路名指引、剩余距离/预计到达时间 ETA、实时车速。
   - 集成 `espeak-ng -v cmn` + PipeWire (`pw-play`) 非阻塞中文语音播报。
   - 内置 **「模拟导航」**（直接演练完整行驶、视角跟随与语音播报）和 **「实景导航」**。
-- **定位支持**：
-  - 启动自动 IP 定位当前城市。
-  - 内置 **UDP 5001 端口 GPS 监听**（支持标准 NMEA `$GPRMC/$GPGGA` 与 `lat,lon,speed,bearing`），可通过附带的 `scripts/android-gps-bridge.sh` 将安卓手机 Termux 真实 GPS 实时推给 Ubuntu 手机。
+- **多源精准定位（室外卫星 GPS + 室内 Wi-Fi BSSID）**：
+  - **本机 ModemManager GPS（D-Bus）**：免 root 自动发现高通基带并按需开启 `GPS_RAW + GPS_NMEA`（1 秒刷新），解析多星座 NMEA（`$xxGGA` / `$xxRMC` / `$GNGNS` / `$xxGSV` 可见与使用卫星数），退出软件时自动恢复省电状态。
+  - **本机 Wi-Fi BSSID 室内精准定位**：免 root 通过 `NetworkManager` D-Bus 采集周围真实扫描到的 Wi-Fi BSSID 与信号强度，调用 Apple 中国区 WPS（`gs-loc-cn.apple.com`，失败回退国际节点）按信号功率加权解算室内位置（实测精度约 20~90 米，自动转换 GCJ-02），解决 Ubuntu 默认 BeaconDB 在国内无覆盖而退化为 25 km IP 定位的问题。
+  - **GeoClue2 融合与外部 UDP 5001**：支持通过系统 `GeoClue2` D-Bus 获取融合定位，同时保留 **UDP 5001** 外部 GPS 监听（支持标准 NMEA `$GPRMC/$GPGGA/$GNGNS` 与 `lat,lon[,speed[,bearing]]`）。
+  - **四级精度优先级防覆盖**：`本机卫星 GPS / UDP > Wi-Fi BSSID 定位 > GeoClue 粗略网络定位 > IP 城市级兜底`，低精度来源绝不会覆盖高精度位置；地图上以**蓝点 + 真实精度蓝圈**标识精准定位，以**橙点 + 大橙圈**提示粗略定位。
+  - **右侧「定位」按钮**：点击立即触发 Wi-Fi 重新扫描定位与本机 GPS 刷新；拿到精准坐标后自动居中放大并显示精度，搜星期间实时提示可见卫星数与状态。
 
 ## 编译与安装
 
 ```bash
-sudo apt install -y gcc pkg-config libgtk-3-dev libcurl4-openssl-dev libsqlite3-dev espeak-ng
+sudo apt install -y gcc pkg-config libgtk-3-dev libglib2.0-dev libcurl4-openssl-dev libsqlite3-dev espeak-ng
 make
+sudo install -m 0755 gmap /usr/local/bin/gmap
 ./gmap
 ```
+
+> **小米 12S Ultra（SM8475）本机定位前置说明**：
+> - 若要使本机 ModemManager GPS 正常工作，需安装带 `AFW` 客户端鉴权补丁的 `libqmi`（`1.38.0-1thor1`）与 `ModemManager`（`1.25.95-1ubuntu1thor2`）。
+> - 若需同时启用 `GeoClue2` 融合定位，需开启桌面定位开关并在 `/etc/geoclue/geoclue.conf` 中放行 `org.local.gmap`：
+>   ```bash
+>   gsettings set org.gnome.system.location enabled true
+>   ```
+>   ```ini
+>   [org.local.gmap]
+>   allowed=true
+>   system=false
+>   users=
+>   ```
 
 运行核心网络与算法自检：
 
