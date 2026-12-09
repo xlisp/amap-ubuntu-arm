@@ -69,7 +69,12 @@ typedef struct {
     double my_lat, my_lon;
     double my_bearing;
     double my_speed_mps;
+    double my_accuracy_m;
+    int my_satellites;
+    LocQuality my_quality;
+    char my_source[32];
     char my_city[64];
+    gboolean pending_center_on_gps;
 
     /* 选中点 (点击地图或搜索结果) */
     gboolean has_pick;
@@ -520,12 +525,30 @@ static void draw_pin(cairo_t *cr, double x, double y,
     draw_pango_text(cr, glyph, x, cy, 10.5, TRUE, 1, 1, 1, 1, TRUE, TRUE);
 }
 
-static void draw_me_marker(cairo_t *cr, double x, double y, double bearing, gboolean nav_arrow)
+static void draw_me_marker(cairo_t *cr, double x, double y, double bearing,
+                           gboolean nav_arrow, double acc_px, LocQuality quality)
 {
-    /* 蓝色定位精度光晕 */
-    cairo_set_source_rgba(cr, 0.09, 0.47, 1.0, 0.20);
-    cairo_arc(cr, x, y, nav_arrow ? 26 : 20, 0, 2 * M_PI);
+    /* 蓝色定位精度光晕 (按真实精度绘制，上限限制在 120px 免遮挡全屏) */
+    double halo = nav_arrow ? 26.0 : 20.0;
+    if (acc_px > halo)
+        halo = acc_px > 120.0 ? 120.0 : acc_px;
+
+    if (quality == LOC_SRC_GPS) {
+        cairo_set_source_rgba(cr, 0.09, 0.47, 1.0, 0.20);
+    } else {
+        /* 粗略网络/IP定位使用淡橙色大圈提醒非精确GPS */
+        cairo_set_source_rgba(cr, 1.0, 0.55, 0.0, 0.16);
+    }
+    cairo_arc(cr, x, y, halo, 0, 2 * M_PI);
     cairo_fill(cr);
+    if (halo > 28.0) {
+        cairo_set_source_rgba(cr, quality == LOC_SRC_GPS ? 0.09 : 1.0,
+                              quality == LOC_SRC_GPS ? 0.47 : 0.55,
+                              quality == LOC_SRC_GPS ? 1.0 : 0.0, 0.45);
+        cairo_set_line_width(cr, 1.5);
+        cairo_arc(cr, x, y, halo, 0, 2 * M_PI);
+        cairo_stroke(cr);
+    }
 
     if (nav_arrow && bearing >= 0.0) {
         cairo_save(cr);
@@ -544,7 +567,10 @@ static void draw_me_marker(cairo_t *cr, double x, double y, double bearing, gboo
         cairo_restore(cr);
     } else {
         cairo_arc(cr, x, y, 9, 0, 2 * M_PI);
-        cairo_set_source_rgb(cr, 0.09, 0.47, 1.0);
+        if (quality == LOC_SRC_GPS)
+            cairo_set_source_rgb(cr, 0.09, 0.47, 1.0);
+        else
+            cairo_set_source_rgb(cr, 0.95, 0.52, 0.05);
         cairo_fill_preserve(cr);
         cairo_set_source_rgb(cr, 1, 1, 1);
         cairo_set_line_width(cr, 3.0);
@@ -719,7 +745,9 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer ud)
     if (a->has_me) {
         double x = lon2px(a->my_lon, z) - px0;
         double y = lat2px(a->my_lat, z) - py0;
-        draw_me_marker(cr, x, y, a->my_bearing, a->nav_state != NAV_OFF);
+        double m_per_px = 156543.03392 * cos(a->my_lat * M_PI / 180.0) / (double)(1 << z);
+        double acc_px = (a->my_accuracy_m > 0.0 && m_per_px > 0.0) ? (a->my_accuracy_m / m_per_px) : 0.0;
+        draw_me_marker(cr, x, y, a->my_bearing, a->nav_state != NAV_OFF, acc_px, a->my_quality);
     }
 
     /* 5. 比例尺 (仅当底部卡片隐藏时贴底, 否则上移) */
@@ -1138,7 +1166,7 @@ static void stop_navigation(App *a, gboolean speak)
     gtk_widget_queue_draw(a->da);
 }
 
-/* ---------- 外部 GPS 回调 (UDP 5001) ---------- */
+/* ---------- 多源 GPS / GeoClue / UDP 回调 ---------- */
 
 static void on_gps_fix(const GpsFix *fix, gpointer ud)
 {
@@ -1148,11 +1176,21 @@ static void on_gps_fix(const GpsFix *fix, gpointer ud)
     /* 模拟导航期间忽略真实 GPS 覆盖位置 */
     if (a->nav_state == NAV_SIM)
         return;
+    /* 低精度源(网络/IP)绝不覆盖已获得的高精度 GPS 定位 */
+    if (fix->quality < a->my_quality)
+        return;
+
+    gboolean upgraded_to_gps = (a->my_quality < LOC_SRC_GPS && fix->quality == LOC_SRC_GPS);
+    gboolean first_fix = (!a->has_me);
 
     a->has_me = TRUE;
     a->my_lat = fix->lat;
     a->my_lon = fix->lon;
     a->my_speed_mps = fix->speed_mps;
+    a->my_accuracy_m = fix->accuracy_m;
+    a->my_satellites = fix->satellites;
+    a->my_quality = fix->quality;
+    snprintf(a->my_source, sizeof a->my_source, "%s", fix->source);
     if (fix->bearing >= 0.0)
         a->my_bearing = fix->bearing;
 
@@ -1181,7 +1219,32 @@ static void on_gps_fix(const GpsFix *fix, gpointer ud)
         }
     }
 
-    if (a->follow_me) {
+    if (upgraded_to_gps || (fix->quality == LOC_SRC_GPS && a->pending_center_on_gps)) {
+        a->pending_center_on_gps = FALSE;
+        a->follow_me = TRUE;
+        set_btn_active(a->btn_follow, "fab-btn-active", TRUE);
+        center_on(a, a->my_lat, a->my_lon, a->zoom < 16 ? 16 : a->zoom);
+        char msg[128];
+        if (fix->accuracy_m > 0.0 && fix->satellites > 0)
+            snprintf(msg, sizeof msg, "已定位 (%s · 精度约 %.0fm · %d星)",
+                     fix->source, fix->accuracy_m, fix->satellites);
+        else if (fix->accuracy_m > 0.0)
+            snprintf(msg, sizeof msg, "已定位 (%s · 精度约 %.0fm)",
+                     fix->source, fix->accuracy_m);
+        else
+            snprintf(msg, sizeof msg, "已定位 (%s)", fix->source);
+        set_toast(a, msg);
+    } else if (first_fix && fix->quality == LOC_SRC_NETWORK) {
+        center_on(a, a->my_lat, a->my_lon, 13);
+        char msg[160];
+        if (fix->accuracy_m >= 1000.0)
+            snprintf(msg, sizeof msg, "网络粗略定位 (±%.1fkm)，本机GPS搜星中…",
+                     fix->accuracy_m / 1000.0);
+        else
+            snprintf(msg, sizeof msg, "网络定位 (±%.0fm)，本机GPS搜星中…",
+                     fix->accuracy_m > 0 ? fix->accuracy_m : 500.0);
+        set_toast(a, msg);
+    } else if (a->follow_me) {
         a->clat = a->my_lat;
         a->clon = a->my_lon;
     }
@@ -1409,15 +1472,22 @@ static gboolean ipgeo_done_idle(gpointer ud)
 {
     IpGeoMsg *m = ud;
     App *a = m->a;
-    if (m->rc == 0 && !a->has_me) {
+    /* 仅当尚未获得 GPS 或网络定位时才使用 IP 城市级兜底 */
+    if (m->rc == 0 && a->my_quality < LOC_SRC_IP) {
         a->has_me = TRUE;
         a->my_lat = m->lat;
         a->my_lon = m->lon;
+        a->my_accuracy_m = 15000.0;
+        a->my_quality = LOC_SRC_IP;
+        snprintf(a->my_source, sizeof a->my_source, "IP粗略定位");
         snprintf(a->my_city, sizeof a->my_city, "%s", m->city);
-        center_on(a, m->lat, m->lon, 13);
-        char msg[128];
-        snprintf(msg, sizeof msg, "已定位到 %s (支持 UDP:5001 接入手机GPS)",
-                 m->city[0] ? m->city : "当前位置");
+        center_on(a, m->lat, m->lon, 12);
+        GpsStatus st;
+        gps_listener_get_status(a->gps, &st);
+        char msg[256];
+        snprintf(msg, sizeof msg, "IP城市级定位: %s (%s)",
+                 m->city[0] ? m->city : "粗略区域",
+                 st.status_text[0] ? st.status_text : "本机GPS搜星中…");
         set_toast(a, msg);
     }
     g_free(m);
@@ -1752,12 +1822,40 @@ static void on_center_me(GtkWidget *w, gpointer ud)
 {
     App *a = ud;
     (void)w;
+    a->follow_me = TRUE;
+    a->pending_center_on_gps = TRUE;
+    set_btn_active(a->btn_follow, "fab-btn-active", TRUE);
+
+    /* 主动请求本机 ModemManager GPS / GeoClue 刷新定位 */
+    gps_listener_request_refresh(a->gps);
+
+    if (a->has_me && a->my_quality == LOC_SRC_GPS) {
+        a->pending_center_on_gps = FALSE;
+        center_on(a, a->my_lat, a->my_lon, a->zoom < 16 ? 16 : a->zoom);
+        char msg[160];
+        if (a->my_accuracy_m > 0.0)
+            snprintf(msg, sizeof msg, "当前位置 · %s (精度约 %.0fm · %.5f, %.5f)",
+                     a->my_source[0] ? a->my_source : "本机GPS",
+                     a->my_accuracy_m, a->my_lat, a->my_lon);
+        else
+            snprintf(msg, sizeof msg, "当前位置 · %s (%.5f, %.5f)",
+                     a->my_source[0] ? a->my_source : "本机GPS",
+                     a->my_lat, a->my_lon);
+        set_toast(a, msg);
+        return;
+    }
+
+    GpsStatus st;
+    gps_listener_get_status(a->gps, &st);
     if (a->has_me) {
-        a->follow_me = TRUE;
-        set_btn_active(a->btn_follow, "fab-btn-active", TRUE);
-        center_on(a, a->my_lat, a->my_lon, a->zoom < 15 ? 15 : a->zoom);
+        center_on(a, a->my_lat, a->my_lon, a->zoom < 13 ? 13 : a->zoom);
+        char msg[256];
+        snprintf(msg, sizeof msg, "暂为%s，%s",
+                 a->my_source[0] ? a->my_source : "粗略定位",
+                 st.status_text[0] ? st.status_text : "正在获取本机GPS…");
+        set_toast(a, msg);
     } else {
-        set_toast(a, "正在定位当前城市…");
+        set_toast(a, st.status_text[0] ? st.status_text : "正在获取本机 GPS 定位…");
         g_thread_new("ipgeo", ipgeo_thread, a);
     }
 }
@@ -2001,6 +2099,8 @@ int main(int argc, char **argv)
         a.has_me = TRUE;
         a.my_lat = a.clat;
         a.my_lon = a.clon;
+        a.my_quality = LOC_SRC_GPS;
+        snprintf(a.my_source, sizeof a.my_source, "指定坐标");
     }
     if (argc >= 4)
         a.zoom = atoi(argv[3]);

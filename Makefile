@@ -1,4 +1,4 @@
-PKGS  = gtk+-3.0 pangocairo libcurl sqlite3
+PKGS  = gtk+-3.0 gio-2.0 pangocairo libcurl sqlite3
 CC    ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra -std=c11
 CFLAGS += $(shell pkg-config --cflags $(PKGS)) -D_GNU_SOURCE
