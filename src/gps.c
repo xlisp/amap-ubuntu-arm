@@ -1,9 +1,11 @@
 #include "gps.h"
 #include "coord.h"
 #include <arpa/inet.h>
+#include <curl/curl.h>
 #include <gio/gio.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -548,6 +550,389 @@ static void geoclue_poll_location(GpsListener *g, GDBusConnection *bus,
     g_free(lpath_dup);
 }
 
+/* ---------- Wi-Fi BSSID 室内精准定位 (NetworkManager D-Bus + Apple WPS) ---------- */
+
+typedef struct {
+    uint8_t mac[6];
+    char mac_str[18];
+    int strength; /* 0..100 */
+} WifiAp;
+
+static gboolean parse_mac_bytes(const char *s, uint8_t out[6])
+{
+    unsigned int b[6] = { 0 };
+    if (!s || sscanf(s, "%x:%x:%x:%x:%x:%x",
+                     &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+        return FALSE;
+    for (int i = 0; i < 6; i++)
+        out[i] = (uint8_t)(b[i] & 0xFF);
+    return TRUE;
+}
+
+static int nm_collect_wifi_aps(GDBusConnection *bus, WifiAp *out, int max_aps, gboolean req_scan)
+{
+    GVariant *res = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+        "org.freedesktop.NetworkManager", "GetDevices",
+        NULL, G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+    if (!res)
+        return 0;
+
+    int count = 0;
+    GVariantIter *dev_iter = NULL;
+    g_variant_get(res, "(ao)", &dev_iter);
+    const char *dev_path = NULL;
+    while (g_variant_iter_loop(dev_iter, "&o", &dev_path)) {
+        GVariant *tres = g_dbus_connection_call_sync(
+            bus, "org.freedesktop.NetworkManager", dev_path,
+            "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.freedesktop.NetworkManager.Device", "DeviceType"),
+            G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+        if (!tres)
+            continue;
+        GVariant *tval = NULL;
+        g_variant_get(tres, "(v)", &tval);
+        guint32 dtype = g_variant_get_uint32(tval);
+        g_variant_unref(tval);
+        g_variant_unref(tres);
+        if (dtype != 2) /* NM_DEVICE_TYPE_WIFI */
+            continue;
+
+        if (req_scan) {
+            GVariantBuilder b;
+            g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+            GVariant *sres = g_dbus_connection_call_sync(
+                bus, "org.freedesktop.NetworkManager", dev_path,
+                "org.freedesktop.NetworkManager.Device.Wireless", "RequestScan",
+                g_variant_new("(a{sv})", &b),
+                NULL, G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+            if (sres) g_variant_unref(sres);
+        }
+
+        GVariant *apres = g_dbus_connection_call_sync(
+            bus, "org.freedesktop.NetworkManager", dev_path,
+            "org.freedesktop.NetworkManager.Device.Wireless", "GetAllAccessPoints",
+            NULL, G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+        if (!apres)
+            continue;
+
+        GVariantIter *ap_iter = NULL;
+        g_variant_get(apres, "(ao)", &ap_iter);
+        const char *ap_path = NULL;
+        while (count < max_aps && g_variant_iter_loop(ap_iter, "&o", &ap_path)) {
+            GVariant *pres = g_dbus_connection_call_sync(
+                bus, "org.freedesktop.NetworkManager", ap_path,
+                "org.freedesktop.DBus.Properties", "GetAll",
+                g_variant_new("(s)", "org.freedesktop.NetworkManager.AccessPoint"),
+                G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+            if (!pres)
+                continue;
+            GVariant *dict = NULL;
+            g_variant_get(pres, "(@a{sv})", &dict);
+            const char *hw = NULL;
+            guchar strength = 0;
+            gboolean ok_hw = g_variant_lookup(dict, "HwAddress", "&s", &hw);
+            g_variant_lookup(dict, "Strength", "y", &strength);
+            uint8_t mac[6];
+            if (ok_hw && parse_mac_bytes(hw, mac)) {
+                /* 去重：同一 BSSID 保留信号更强的一条 */
+                int dup_idx = -1;
+                for (int i = 0; i < count; i++) {
+                    if (memcmp(out[i].mac, mac, 6) == 0) { dup_idx = i; break; }
+                }
+                if (dup_idx >= 0) {
+                    if ((int)strength > out[dup_idx].strength)
+                        out[dup_idx].strength = (int)strength;
+                } else {
+                    memcpy(out[count].mac, mac, 6);
+                    snprintf(out[count].mac_str, sizeof out[count].mac_str,
+                             "%02x:%02x:%02x:%02x:%02x:%02x",
+                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                    out[count].strength = (int)strength;
+                    count++;
+                }
+            }
+            g_variant_unref(dict);
+            g_variant_unref(pres);
+        }
+        g_variant_iter_free(ap_iter);
+        g_variant_unref(apres);
+    }
+    g_variant_iter_free(dev_iter);
+    g_variant_unref(res);
+
+    /* 按信号强度降序排列 */
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (out[j].strength > out[i].strength) {
+                WifiAp tmp = out[i];
+                out[i] = out[j];
+                out[j] = tmp;
+            }
+        }
+    }
+    return count;
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} ByteBuf;
+
+static void bb_append(ByteBuf *b, const void *src, size_t n)
+{
+    if (b->len + n > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 512;
+        while (ncap < b->len + n) ncap *= 2;
+        uint8_t *p = realloc(b->data, ncap);
+        if (!p) return;
+        b->data = p;
+        b->cap = ncap;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+static void bb_varint(ByteBuf *b, uint64_t v)
+{
+    uint8_t tmp[10];
+    size_t n = 0;
+    do {
+        uint8_t byte = (uint8_t)(v & 0x7F);
+        v >>= 7;
+        if (v) byte |= 0x80;
+        tmp[n++] = byte;
+    } while (v && n < sizeof tmp);
+    bb_append(b, tmp, n);
+}
+
+static void bb_pb_bytes(ByteBuf *b, uint32_t field, const void *data, size_t len)
+{
+    bb_varint(b, ((uint64_t)field << 3) | 2u);
+    bb_varint(b, (uint64_t)len);
+    bb_append(b, data, len);
+}
+
+static void bb_pb_varint(ByteBuf *b, uint32_t field, uint64_t val)
+{
+    bb_varint(b, ((uint64_t)field << 3) | 0u);
+    bb_varint(b, val);
+}
+
+static size_t wps_curl_write(void *ptr, size_t sz, size_t nmemb, void *ud)
+{
+    ByteBuf *b = ud;
+    size_t total = sz * nmemb;
+    if (b->len + total > 512 * 1024)
+        return 0;
+    bb_append(b, ptr, total);
+    return total;
+}
+
+static gboolean pb_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out)
+{
+    uint64_t val = 0;
+    int shift = 0;
+    while (*pos < len && shift < 64) {
+        uint8_t byte = buf[(*pos)++];
+        val |= (uint64_t)(byte & 0x7F) << shift;
+        if (!(byte & 0x80)) {
+            *out = val;
+            return TRUE;
+        }
+        shift += 7;
+    }
+    return FALSE;
+}
+
+static gboolean pb_skip_field(const uint8_t *buf, size_t len, size_t *pos, uint32_t wt)
+{
+    uint64_t v = 0;
+    if (wt == 0) return pb_read_varint(buf, len, pos, &v);
+    if (wt == 1) { if (*pos + 8 > len) return FALSE; *pos += 8; return TRUE; }
+    if (wt == 2) {
+        if (!pb_read_varint(buf, len, pos, &v) || *pos + v > len) return FALSE;
+        *pos += (size_t)v;
+        return TRUE;
+    }
+    if (wt == 5) { if (*pos + 4 > len) return FALSE; *pos += 4; return TRUE; }
+    return FALSE;
+}
+
+static gboolean wifi_wps_geolocate(const WifiAp *aps, int n_aps, GpsFix *out)
+{
+    if (!aps || n_aps <= 0 || !out)
+        return FALSE;
+
+    int send_n = n_aps > 24 ? 24 : n_aps;
+    ByteBuf pb = { 0 };
+    for (int i = 0; i < send_n; i++) {
+        ByteBuf dev = { 0 };
+        bb_pb_bytes(&dev, 1, aps[i].mac_str, strlen(aps[i].mac_str));
+        bb_pb_bytes(&pb, 2, dev.data, dev.len);
+        free(dev.data);
+    }
+    bb_pb_varint(&pb, 3, 0);
+    bb_pb_varint(&pb, 4, 100);
+
+    static const uint8_t kHdr[] = {
+        0x00, 0x01, 0x00, 0x05, 'e', 'n', '_', 'U', 'S',
+        0x00, 0x13, 'c', 'o', 'm', '.', 'a', 'p', 'p', 'l', 'e', '.', 'l', 'o', 'c', 'a', 't', 'i', 'o', 'n', 'd',
+        0x00, 0x0a, '8', '.', '1', '.', '1', '2', 'B', '4', '1', '1',
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00
+    };
+    ByteBuf req = { 0 };
+    bb_append(&req, kHdr, sizeof kHdr);
+    uint8_t len_be[2] = { (uint8_t)((pb.len >> 8) & 0xFF), (uint8_t)(pb.len & 0xFF) };
+    bb_append(&req, len_be, 2);
+    bb_append(&req, pb.data, pb.len);
+    free(pb.data);
+
+    static const char *urls[] = {
+        "https://gs-loc-cn.apple.com/clls/wloc",
+        "https://gs-loc.apple.com/clls/wloc"
+    };
+
+    gboolean ok = FALSE;
+    for (int u = 0; u < 2 && !ok; u++) {
+        CURL *c = curl_easy_init();
+        if (!c)
+            break;
+        ByteBuf resp = { 0 };
+        struct curl_slist *hdrs = NULL;
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/x-www-form-urlencoded");
+        curl_easy_setopt(c, CURLOPT_URL, urls[u]);
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "locationd/1753.17 CFNetwork/711.1.12 Darwin/14.0.0");
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, req.data);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)req.len);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, wps_curl_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &resp);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 6L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 4L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+
+        CURLcode rc = curl_easy_perform(c);
+        long http_code = 0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http_code);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(c);
+
+        if (rc == CURLE_OK && http_code == 200 && resp.len > 10) {
+            const uint8_t *buf = resp.data + 10;
+            size_t blen = resp.len - 10;
+            size_t pos = 0;
+
+            double sum_w = 0.0, sum_lat = 0.0, sum_lon = 0.0;
+            double best_acc = 1e9;
+            int hits = 0;
+
+            while (pos < blen) {
+                uint64_t tag = 0;
+                if (!pb_read_varint(buf, blen, &pos, &tag))
+                    break;
+                uint32_t fn = (uint32_t)(tag >> 3), wt = (uint32_t)(tag & 7);
+                if (fn == 2 && wt == 2) {
+                    uint64_t mlen = 0;
+                    if (!pb_read_varint(buf, blen, &pos, &mlen) || pos + mlen > blen)
+                        break;
+                    const uint8_t *mbuf = buf + pos;
+                    size_t mpos = 0, msz = (size_t)mlen;
+                    pos += msz;
+
+                    uint8_t rmac[6] = { 0 };
+                    gboolean has_mac = FALSE;
+                    double rlat = -180.0, rlon = -180.0, racc = 100.0;
+
+                    while (mpos < msz) {
+                        uint64_t ctag = 0;
+                        if (!pb_read_varint(mbuf, msz, &mpos, &ctag))
+                            break;
+                        uint32_t cfn = (uint32_t)(ctag >> 3), cwt = (uint32_t)(ctag & 7);
+                        if (cfn == 1 && cwt == 2) {
+                            uint64_t slen = 0;
+                            if (!pb_read_varint(mbuf, msz, &mpos, &slen) || mpos + slen > msz)
+                                break;
+                            char mstr[32] = { 0 };
+                            size_t cpy = slen < sizeof(mstr) - 1 ? (size_t)slen : sizeof(mstr) - 1;
+                            memcpy(mstr, mbuf + mpos, cpy);
+                            mpos += (size_t)slen;
+                            has_mac = parse_mac_bytes(mstr, rmac);
+                        } else if (cfn == 2 && cwt == 2) {
+                            uint64_t llen = 0;
+                            if (!pb_read_varint(mbuf, msz, &mpos, &llen) || mpos + llen > msz)
+                                break;
+                            const uint8_t *lbuf = mbuf + mpos;
+                            size_t lpos = 0, lsz = (size_t)llen;
+                            mpos += lsz;
+                            while (lpos < lsz) {
+                                uint64_t ltag = 0;
+                                if (!pb_read_varint(lbuf, lsz, &lpos, &ltag))
+                                    break;
+                                uint32_t lfn = (uint32_t)(ltag >> 3), lwt = (uint32_t)(ltag & 7);
+                                if (lwt == 0 && (lfn == 1 || lfn == 2 || lfn == 3)) {
+                                    uint64_t v = 0;
+                                    if (!pb_read_varint(lbuf, lsz, &lpos, &v))
+                                        break;
+                                    int64_t sv = (int64_t)v;
+                                    if (lfn == 1) rlat = (double)sv * 1e-8;
+                                    else if (lfn == 2) rlon = (double)sv * 1e-8;
+                                    else if (lfn == 3 && sv > 0) racc = (double)sv;
+                                } else if (!pb_skip_field(lbuf, lsz, &lpos, lwt)) {
+                                    break;
+                                }
+                            }
+                        } else if (!pb_skip_field(mbuf, msz, &mpos, cwt)) {
+                            break;
+                        }
+                    }
+
+                    if (has_mac && rlat > -90.0 && rlat < 90.0 && rlon > -180.0 && rlon < 180.0 &&
+                        (fabs(rlat) > 0.001 || fabs(rlon) > 0.001)) {
+                        for (int i = 0; i < send_n; i++) {
+                            if (memcmp(aps[i].mac, rmac, 6) == 0) {
+                                double w = pow(10.0, ((double)aps[i].strength - 100.0) / 25.0);
+                                if (racc > 10.0)
+                                    w /= (racc / 50.0);
+                                sum_w += w;
+                                sum_lat += rlat * w;
+                                sum_lon += rlon * w;
+                                if (racc < best_acc)
+                                    best_acc = racc;
+                                hits++;
+                                break;
+                            }
+                        }
+                    }
+                } else if (!pb_skip_field(buf, blen, &pos, wt)) {
+                    break;
+                }
+            }
+
+            if (hits > 0 && sum_w > 0.0) {
+                double wlat = sum_lat / sum_w;
+                double wlon = sum_lon / sum_w;
+                double est_acc = best_acc / sqrt((double)hits);
+                if (est_acc < 15.0) est_acc = 15.0;
+                memset(out, 0, sizeof *out);
+                wgs84_to_gcj02(wlat, wlon, &out->lat, &out->lon);
+                out->bearing = -1.0;
+                out->accuracy_m = est_acc;
+                out->satellites = hits; /* 复用记录匹配的 Wi-Fi 数量 */
+                out->quality = LOC_SRC_WIFI;
+                out->valid = TRUE;
+                snprintf(out->source, sizeof out->source, "Wi-Fi定位");
+                ok = TRUE;
+            }
+        }
+        free(resp.data);
+    }
+
+    free(req.data);
+    return ok;
+}
+
 static gpointer gps_native_thread(gpointer ud)
 {
     GpsListener *g = ud;
@@ -569,7 +954,23 @@ static gpointer gps_native_thread(gpointer ud)
     while (!g_atomic_int_get(&g->stop)) {
         gboolean force_refresh = g_atomic_int_compare_and_exchange(&g->refresh_req, 1, 0);
 
-        /* 1. 连接并启用 ModemManager GPS */
+        /* 1. Wi-Fi BSSID 室内精准定位 (启动立即执行 + 刷新立即执行 + 无GPS时每30秒刷新) */
+        gboolean have_gps = FALSE;
+        g_mutex_lock(&g->status_lock);
+        have_gps = g->status.has_gps_fix;
+        g_mutex_unlock(&g->status_lock);
+
+        if ((!have_gps && (tick == 0 || tick % 30 == 0)) || force_refresh) {
+            WifiAp aps[32];
+            int naps = nm_collect_wifi_aps(bus, aps, 32, force_refresh);
+            if (naps > 0) {
+                GpsFix wfix;
+                if (wifi_wps_geolocate(aps, naps, &wfix))
+                    emit_fix(g, &wfix);
+            }
+        }
+
+        /* 2. 连接并启用 ModemManager GPS */
         if (!modem_path && (tick % 5 == 0 || force_refresh)) {
             modem_path = mm_find_modem_path(bus);
             if (modem_path) {
@@ -598,7 +999,7 @@ static gpointer gps_native_thread(gpointer ud)
         if (modem_path)
             mm_poll_location(g, bus, modem_path);
 
-        /* 2. 连接 GeoClue2 作为融合补充 */
+        /* 3. 连接 GeoClue2 作为融合补充 */
         if (!gc_client && (tick % 10 == 0 || force_refresh))
             gc_client = geoclue_start_client(bus);
         if (gc_client && (tick % 2 == 0 || force_refresh)) {

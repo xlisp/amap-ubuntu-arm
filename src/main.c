@@ -533,7 +533,8 @@ static void draw_me_marker(cairo_t *cr, double x, double y, double bearing,
     if (acc_px > halo)
         halo = acc_px > 120.0 ? 120.0 : acc_px;
 
-    if (quality == LOC_SRC_GPS) {
+    gboolean is_precise = (quality >= LOC_SRC_WIFI);
+    if (is_precise) {
         cairo_set_source_rgba(cr, 0.09, 0.47, 1.0, 0.20);
     } else {
         /* 粗略网络/IP定位使用淡橙色大圈提醒非精确GPS */
@@ -542,9 +543,9 @@ static void draw_me_marker(cairo_t *cr, double x, double y, double bearing,
     cairo_arc(cr, x, y, halo, 0, 2 * M_PI);
     cairo_fill(cr);
     if (halo > 28.0) {
-        cairo_set_source_rgba(cr, quality == LOC_SRC_GPS ? 0.09 : 1.0,
-                              quality == LOC_SRC_GPS ? 0.47 : 0.55,
-                              quality == LOC_SRC_GPS ? 1.0 : 0.0, 0.45);
+        cairo_set_source_rgba(cr, is_precise ? 0.09 : 1.0,
+                              is_precise ? 0.47 : 0.55,
+                              is_precise ? 1.0 : 0.0, 0.45);
         cairo_set_line_width(cr, 1.5);
         cairo_arc(cr, x, y, halo, 0, 2 * M_PI);
         cairo_stroke(cr);
@@ -567,7 +568,7 @@ static void draw_me_marker(cairo_t *cr, double x, double y, double bearing,
         cairo_restore(cr);
     } else {
         cairo_arc(cr, x, y, 9, 0, 2 * M_PI);
-        if (quality == LOC_SRC_GPS)
+        if (is_precise)
             cairo_set_source_rgb(cr, 0.09, 0.47, 1.0);
         else
             cairo_set_source_rgb(cr, 0.95, 0.52, 0.05);
@@ -1180,7 +1181,7 @@ static void on_gps_fix(const GpsFix *fix, gpointer ud)
     if (fix->quality < a->my_quality)
         return;
 
-    gboolean upgraded_to_gps = (a->my_quality < LOC_SRC_GPS && fix->quality == LOC_SRC_GPS);
+    gboolean upgraded_precise = (fix->quality >= LOC_SRC_WIFI && fix->quality > a->my_quality);
     gboolean first_fix = (!a->has_me);
 
     a->has_me = TRUE;
@@ -1219,20 +1220,24 @@ static void on_gps_fix(const GpsFix *fix, gpointer ud)
         }
     }
 
-    if (upgraded_to_gps || (fix->quality == LOC_SRC_GPS && a->pending_center_on_gps)) {
+    if (upgraded_precise || (fix->quality >= LOC_SRC_WIFI && a->pending_center_on_gps)) {
         a->pending_center_on_gps = FALSE;
         a->follow_me = TRUE;
         set_btn_active(a->btn_follow, "fab-btn-active", TRUE);
         center_on(a, a->my_lat, a->my_lon, a->zoom < 16 ? 16 : a->zoom);
-        char msg[128];
-        if (fix->accuracy_m > 0.0 && fix->satellites > 0)
+        char msg[160];
+        if (fix->quality == LOC_SRC_WIFI) {
+            snprintf(msg, sizeof msg, "已定位 (%s · 精度约 %.0fm)",
+                     fix->source, fix->accuracy_m > 0.0 ? fix->accuracy_m : 80.0);
+        } else if (fix->accuracy_m > 0.0 && fix->satellites > 0) {
             snprintf(msg, sizeof msg, "已定位 (%s · 精度约 %.0fm · %d星)",
                      fix->source, fix->accuracy_m, fix->satellites);
-        else if (fix->accuracy_m > 0.0)
+        } else if (fix->accuracy_m > 0.0) {
             snprintf(msg, sizeof msg, "已定位 (%s · 精度约 %.0fm)",
                      fix->source, fix->accuracy_m);
-        else
+        } else {
             snprintf(msg, sizeof msg, "已定位 (%s)", fix->source);
+        }
         set_toast(a, msg);
     } else if (first_fix && fix->quality == LOC_SRC_NETWORK) {
         center_on(a, a->my_lat, a->my_lon, 13);
@@ -1829,17 +1834,17 @@ static void on_center_me(GtkWidget *w, gpointer ud)
     /* 主动请求本机 ModemManager GPS / GeoClue 刷新定位 */
     gps_listener_request_refresh(a->gps);
 
-    if (a->has_me && a->my_quality == LOC_SRC_GPS) {
+    if (a->has_me && a->my_quality >= LOC_SRC_WIFI) {
         a->pending_center_on_gps = FALSE;
         center_on(a, a->my_lat, a->my_lon, a->zoom < 16 ? 16 : a->zoom);
         char msg[160];
         if (a->my_accuracy_m > 0.0)
             snprintf(msg, sizeof msg, "当前位置 · %s (精度约 %.0fm · %.5f, %.5f)",
-                     a->my_source[0] ? a->my_source : "本机GPS",
+                     a->my_source[0] ? a->my_source : "精准定位",
                      a->my_accuracy_m, a->my_lat, a->my_lon);
         else
             snprintf(msg, sizeof msg, "当前位置 · %s (%.5f, %.5f)",
-                     a->my_source[0] ? a->my_source : "本机GPS",
+                     a->my_source[0] ? a->my_source : "精准定位",
                      a->my_lat, a->my_lon);
         set_toast(a, msg);
         return;

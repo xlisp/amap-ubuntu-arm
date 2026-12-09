@@ -6,8 +6,9 @@
 typedef enum {
     LOC_SRC_NONE    = 0,
     LOC_SRC_IP      = 1, /* 城市级 IP 粗略定位 (最低优先级) */
-    LOC_SRC_NETWORK = 2, /* GeoClue 基站/WiFi 粗略定位 (精度 > 200m) */
-    LOC_SRC_GPS     = 3, /* 本机 ModemManager GPS / GeoClue 高精度 / UDP:5001 */
+    LOC_SRC_NETWORK = 2, /* GeoClue 基站/网络粗略定位 (精度 > 200m) */
+    LOC_SRC_WIFI    = 3, /* 本机 Wi-Fi BSSID 定位 (室内 20~150m 精准定位) */
+    LOC_SRC_GPS     = 4, /* 本机 ModemManager GPS 卫星 / GeoClue 高精度 / UDP:5001 */
 } LocQuality;
 
 typedef struct {
